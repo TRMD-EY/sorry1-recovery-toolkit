@@ -1,0 +1,68 @@
+name: Windows synthetic checks
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  synthetic-checks:
+    runs-on: windows-2022
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements-test.txt
+
+      - name: Parse PowerShell scripts
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Get-ChildItem -LiteralPath . -Filter '*.ps1' | ForEach-Object {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) {
+              $errors | Format-List
+              throw "PowerShell parser reported errors."
+            }
+          }
+
+      - name: Run RSA self-test
+        run: python tests/smoke.py --rsa-only
+
+      - name: Run Windows synthetic tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $drive = Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' |
+            Where-Object { $_.DeviceID -ne $env:SystemDrive } |
+            Select-Object -First 1
+          if (-not $drive) {
+            throw 'No separate fixed test volume.'
+          }
+          $parent = Join-Path ($drive.DeviceID + '\') ('sorry-synthetic-' + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $parent | Out-Null
+          python tests/smoke.py --work-parent $parent
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Synthetic validation failed.'
+          }
+
+      - name: Build release package
+        run: python build_release.py --output release-assets
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: SORRY1-Release-v0.1.0-alpha
+          path: release-assets/
+          if-no-files-found: error
